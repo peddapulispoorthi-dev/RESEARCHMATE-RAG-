@@ -1,4 +1,25 @@
+import faiss
 from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
+model=SentenceTransformer("all-MiniLM-L6-v2")
+def embed_texts(texts):
+    vectors=model.encode(
+        texts,
+        normalize_embeddings=True
+    )
+    return vectors
+def build_index(chunks):
+    vectors=embed_texts([c["text"]for c in chunks])
+    index=faiss.IndexFlatIP(vectors.shape[1])
+    index.add(vectors)
+    return index
+def search(question, index, chunks, k=10):
+    q = embed_texts([question])
+    scores, ids = index.search(q, k)
+    results = []
+    for i, score in zip(ids[0], scores[0]):
+        results.append((chunks[i], float(score)))
+    return results
 def load_pdf(path):
     reader=PdfReader(path)
     pages=[]
@@ -31,3 +52,18 @@ if __name__=="__main__":
     chunks=chunk_pages(pages,500)
     print(len(chunks))
     print(chunks[0]["text"])
+    vectors=embed_texts([c["text"]for c in chunks])
+    print("Embedding shape:",vectors.shape)
+    index=build_index(chunks)
+    print("FAISS Index built successfully.")
+    print("Total vectors stored:",index.ntotal)
+    results = search(
+    "What is an operating system?",
+    index,
+    chunks,
+    k=4
+    )
+    for chunk, score in results:
+        print("\nSimilarity:", round(score, 3))
+        print("Page:", chunk["page"])
+        print("Text:", chunk["text"][:300])
