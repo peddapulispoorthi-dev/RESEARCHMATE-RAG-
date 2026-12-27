@@ -12,3 +12,6 @@ __pycache__/
 
 # IDE settings
 .vscode/
+
+documents/
+researchmate.db
