@@ -25,7 +25,7 @@ from database import (
 
 st.set_page_config(
     page_title="ResearchMate | AI PDF Assistant",
-    page_icon="📚",
+    page_icon="🧠",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -197,7 +197,7 @@ chat = st.session_state.chats[active_id]
 
 with st.sidebar:
 
-    st.title("📚 ResearchMate")
+    st.title("🧠📄 ResearchMate")
     st.caption("Your AI research workspace")
 
     if st.button("＋ New Chat", use_container_width=True):
@@ -276,9 +276,6 @@ chat = st.session_state.chats[active_id]
 
 
 # ---------------- RESTORE SAVED PDF ----------------
-st.write("DEBUG PDF PATH:", chat["pdf_path"])
-st.write("DEBUG FILE EXISTS:", os.path.exists(chat["pdf_path"]) if chat["pdf_path"] else False)
-st.write("DEBUG INDEX:", chat["index"] is not None)
 if (
     chat["pdf_path"]
     and os.path.exists(chat["pdf_path"])
@@ -325,6 +322,7 @@ elif chat["pdf_path"] and not os.path.exists(chat["pdf_path"]):
     )
 
 
+
 # ---------------- MAIN HEADER ----------------
 
 st.markdown(
@@ -340,8 +338,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.markdown(f"### 💬 {chat['title']}")
-
 
 # ---------------- DOCUMENT STATUS ----------------
 
@@ -350,19 +346,19 @@ if chat["index"] is not None:
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        st.metric("Document", "Ready")
+        st.metric("📄 Document", "Ready")
 
     with col2:
-        st.metric("Pages", len(chat["pages"]))
+        st.metric("📑 Pages", len(chat["pages"]))
 
     with col3:
-        st.metric("Chunks", len(chat["chunks"]))
+        st.metric("🧩 Chunks", len(chat["chunks"]))
 
 elif chat["pdf_name"]:
 
     st.info(
         f"Saved document: {chat['pdf_name']}. "
-        "Upload it again if the saved file is unavailable."
+        "Restoring document..."
     )
 
 else:
@@ -372,6 +368,12 @@ else:
 
 st.divider()
 
+
+# ---------------- CONVERSATION TITLE ----------------
+
+st.markdown(f"### 💬 {chat['title']}")
+
+st.divider()
 
 # ---------------- DISPLAY CHAT ----------------
 
