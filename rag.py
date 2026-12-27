@@ -1,4 +1,6 @@
+import time
 import os
+from tracemalloc import start
 from dotenv import load_dotenv
 from google import genai
 import faiss
@@ -112,15 +114,24 @@ if __name__ == "__main__":
             continue
 
         # Step 5: Retrieve relevant chunks
-        hits = search(question, index, chunks, k=4)
+        start = time.time()
 
-        # Step 6: Generate answer using Gemini
+        hits = search(question, index, chunks, k=12)
+        print("\n--- Retrieved Context ---")
+        for chunk, score in hits:
+            print("\nSimilarity:", round(score, 3))
+            print("Page:", chunk["page"])
+            print("Text:", chunk["text"])
+        print("-------------------------\n")
         print("\nGenerating answer...")
 
         try:
             response=answer(question, hits)
             print("\nAnswer:")
             print(response)
+            elapsed = time.time() - start
+            print(f"\nAnswered in {elapsed:.1f} seconds")
+
         except Exception as e:
             print("\nGemini is temporarily unavailable.")
             print("Please try your question again.")
