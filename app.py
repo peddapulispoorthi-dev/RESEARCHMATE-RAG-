@@ -4,12 +4,13 @@ import hashlib
 import uuid
 import os
 
-from rag import (
+from rag_langchain import (
     load_pdf,
-    chunk_pages,
-    build_index,
-    search,
-    answer,
+    split_documents,
+    create_vector_store,
+    create_retriever,
+    create_llm,
+    create_rag_chain,
 )
 
 from database import (
@@ -137,7 +138,9 @@ if "chats" not in st.session_state:
             "pdf_hash": None,
             "pages": None,
             "chunks": None,
-            "index": None,
+            "vector_store": None,
+        "retriever": None,
+        "rag_chain": None,
         }
 
 
@@ -155,7 +158,9 @@ def create_chat():
         "pdf_hash": None,
         "pages": None,
         "chunks": None,
-        "index": None,
+        "vector_store": None,
+        "retriever": None,
+        "rag_chain": None,
     }
 
     st.session_state.active_chat_id = chat_id
@@ -273,54 +278,47 @@ with st.sidebar:
 
 active_id = st.session_state.active_chat_id
 chat = st.session_state.chats[active_id]
-
+st.sidebar.write("DEBUG CHAT:", active_id)
+st.sidebar.write("DEBUG MESSAGE COUNT:", len(chat["messages"]))
 
 # ---------------- RESTORE SAVED PDF ----------------
+
 if (
     chat["pdf_path"]
     and os.path.exists(chat["pdf_path"])
-    and chat["index"] is None
+    and chat["vector_store"] is None
 ):
-
     try:
-
-        with st.spinner("Restoring your saved PDF..."):
-
-            pages = load_pdf(chat["pdf_path"])
-
-            chunks = chunk_pages(
-                pages,
-                chunk_size=500,
-            )
+        with st.spinner("Restoring your saved PDF with LangChain..."):
+            documents = load_pdf(chat["pdf_path"])
+            chunks = split_documents(documents)
 
             if not chunks:
                 st.error("No readable text found in the saved PDF.")
-
             else:
-
-                index = build_index(chunks)
+                vector_store = create_vector_store(chunks)
+                retriever = create_retriever(vector_store)
+                llm = create_llm()
+                rag_chain = create_rag_chain(retriever, llm)
 
                 with open(chat["pdf_path"], "rb") as pdf_file:
                     pdf_bytes = pdf_file.read()
 
-                chat["pages"] = pages
+                chat["pages"] = documents
                 chat["chunks"] = chunks
-                chat["index"] = index
-                chat["pdf_hash"] = hashlib.sha256(
-                    pdf_bytes
-                ).hexdigest()
+                chat["vector_store"] = vector_store
+                chat["retriever"] = retriever
+                chat["rag_chain"] = rag_chain
+                chat["pdf_hash"] = hashlib.sha256(pdf_bytes).hexdigest()
 
     except Exception as e:
-
         st.error(f"Could not restore saved PDF: {e}")
 
 elif chat["pdf_path"] and not os.path.exists(chat["pdf_path"]):
-
     st.warning(
         "The saved PDF file could not be found. "
         "Please upload the document again."
     )
-
 
 
 # ---------------- MAIN HEADER ----------------
@@ -341,7 +339,7 @@ st.markdown(
 
 # ---------------- DOCUMENT STATUS ----------------
 
-if chat["index"] is not None:
+if chat["vector_store"] is not None:
 
     col1, col2, col3 = st.columns(3)
 
@@ -403,7 +401,6 @@ else:
     and explore your documents using AI.
     """)
 
-
 # ---------------- PDF UPLOAD ----------------
 
 st.divider()
@@ -420,48 +417,35 @@ uploaded_file = st.file_uploader(
 # ---------------- PROCESS AND SAVE PDF ----------------
 
 if uploaded_file is not None:
-
     pdf_bytes = uploaded_file.getvalue()
-
     current_hash = hashlib.sha256(pdf_bytes).hexdigest()
 
     if current_hash != chat["pdf_hash"]:
-
-        with st.spinner("Processing and saving your PDF..."):
-
+        with st.spinner("Processing your PDF with LangChain..."):
             try:
-
-                # Create a unique filename for this conversation
-                safe_filename = uploaded_file.name.replace("\\", "/").split("/")[-1]
-
+                safe_filename = uploaded_file.name.replace("\\\\", "/").split("/")[-1]
                 pdf_path = os.path.join(
                     DOCUMENT_FOLDER,
                     f"{active_id}_{safe_filename}",
                 )
 
-                # Save the uploaded PDF on the computer
                 with open(pdf_path, "wb") as pdf_file:
                     pdf_file.write(pdf_bytes)
 
-                # Extract PDF text
-                pages = load_pdf(pdf_path)
-
-                chunks = chunk_pages(
-                    pages,
-                    chunk_size=500,
-                )
+                documents = load_pdf(pdf_path)
+                chunks = split_documents(documents)
 
                 if not chunks:
                     os.remove(pdf_path)
                     st.error("No readable text found in this PDF.")
                     st.stop()
 
-                # Build FAISS index
-                index = build_index(chunks)
+                vector_store = create_vector_store(chunks)
+                retriever = create_retriever(vector_store)
+                llm = create_llm()
+                rag_chain = create_rag_chain(retriever, llm)
 
-                # Remove the previous PDF if this chat had one
                 old_pdf_path = chat.get("pdf_path")
-
                 if (
                     old_pdf_path
                     and old_pdf_path != pdf_path
@@ -469,15 +453,15 @@ if uploaded_file is not None:
                 ):
                     os.remove(old_pdf_path)
 
-                # Update current conversation
-                chat["pages"] = pages
+                chat["pages"] = documents
                 chat["chunks"] = chunks
-                chat["index"] = index
+                chat["vector_store"] = vector_store
+                chat["retriever"] = retriever
+                chat["rag_chain"] = rag_chain
                 chat["pdf_name"] = safe_filename
                 chat["pdf_path"] = pdf_path
                 chat["pdf_hash"] = current_hash
 
-                # Save PDF information in SQLite
                 save_conversation(
                     active_id,
                     chat["title"],
@@ -486,11 +470,9 @@ if uploaded_file is not None:
                 )
 
                 st.success("PDF processed and saved successfully!")
-
                 st.rerun()
 
             except Exception as e:
-
                 st.error(f"PDF processing error: {e}")
 
 
@@ -508,58 +490,40 @@ with st.form(
     question = st.text_input(
         "Your question",
         placeholder="Ask anything about your uploaded PDF...",
-        disabled=chat["index"] is None,
+        disabled=chat["vector_store"] is None,
         label_visibility="collapsed",
     )
 
     submitted = st.form_submit_button(
         "Send ➤",
         use_container_width=True,
-        disabled=chat["index"] is None,
+        disabled=chat["vector_store"] is None,
     )
 
 
 # ---------------- GENERATE ANSWER ----------------
 
 if submitted and question.strip():
-
     try:
-
         with st.spinner("ResearchMate is thinking..."):
-
-            hits = search(
-                question,
-                chat["index"],
-                chat["chunks"],
-                k=min(12, len(chat["chunks"])),
-            )
-
-            response = answer(question, hits)
+            # Retrieve source documents for display and invoke the LangChain RAG chain.
+            retrieved_docs = chat["retriever"].invoke(question)
+            response = chat["rag_chain"].invoke({"question": question})
 
             source_pages = set()
-
-            for hit in hits:
-
-                chunk = hit[0] if isinstance(hit, tuple) else hit
-
-                if isinstance(chunk, dict):
-
-                    page = chunk.get("page")
-
-                    if page is not None:
-                        source_pages.add(page)
+            for document in retrieved_docs:
+                page = document.metadata.get("page")
+                if page is not None:
+                    # PyPDFLoader stores page numbers starting at zero.
+                    source_pages.add(int(page) + 1)
 
             source_pages = sorted(source_pages)
 
-        # Generate conversation title
         if not chat["messages"]:
-
             chat["title"] = question[:40]
-
             if len(question) > 40:
                 chat["title"] += "..."
 
-        # Save conversation information
         save_conversation(
             active_id,
             chat["title"],
@@ -567,25 +531,17 @@ if submitted and question.strip():
             chat["pdf_path"],
         )
 
-        # Save question
         chat["messages"].append({
             "role": "user",
             "content": question,
         })
+        save_message(active_id, "user", question)
 
-        save_message(
-            active_id,
-            "user",
-            question,
-        )
-
-        # Save answer
         chat["messages"].append({
             "role": "assistant",
             "content": response,
             "sources": source_pages,
         })
-
         save_message(
             active_id,
             "assistant",
@@ -594,9 +550,7 @@ if submitted and question.strip():
         )
 
     except Exception as e:
-
         if not chat["messages"]:
-
             chat["title"] = question[:40]
 
         save_conversation(
@@ -610,26 +564,15 @@ if submitted and question.strip():
             "role": "user",
             "content": question,
         })
-
-        save_message(
-            active_id,
-            "user",
-            question,
-        )
+        save_message(active_id, "user", question)
 
         error_message = f"Sorry, something went wrong: {e}"
-
         chat["messages"].append({
             "role": "assistant",
             "content": error_message,
             "sources": [],
         })
-
-        save_message(
-            active_id,
-            "assistant",
-            error_message,
-        )
+        save_message(active_id, "assistant", error_message)
 
     st.rerun()
 
@@ -640,5 +583,5 @@ st.divider()
 
 st.caption(
     "ResearchMate | Python • Streamlit • SQLite • "
-    "FAISS • Sentence Transformers • Gemini"
+    "LangChain • FAISS • Hugging Face • Gemini"
 )
