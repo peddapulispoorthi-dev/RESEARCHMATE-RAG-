@@ -1,28 +1,24 @@
+
 # ==========================================
-# ResearchMate - LangChain RAG Implementation
+# ResearchMate - Conversational LangChain RAG
 # ==========================================
-from langchain_core.runnables import RunnableLambda
 
 import os
 
 from dotenv import load_dotenv
 
 from langchain_community.document_loaders import PyPDFLoader
-
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-
 from langchain_huggingface import HuggingFaceEmbeddings
-
 from langchain_community.vectorstores import FAISS
-
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-from langchain_core.prompts import ChatPromptTemplate
-
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.messages import HumanMessage, AIMessage
 
+from langchain_classic.chains import create_history_aware_retriever
 
-# Load environment variables
 load_dotenv()
 
 
@@ -33,7 +29,6 @@ load_dotenv()
 def load_pdf(file_path):
 
     loader = PyPDFLoader(file_path)
-
     documents = loader.load()
 
     print(f"Total pages loaded: {len(documents)}")
@@ -58,8 +53,10 @@ def split_documents(documents):
     print(f"Total chunks created: {len(chunks)}")
 
     return chunks
+
+
 # ==========================================
-# STEP 3: CREATE EMBEDDINGS AND FAISS INDEX
+# STEP 3: CREATE EMBEDDINGS AND FAISS
 # ==========================================
 
 def create_vector_store(chunks):
@@ -76,6 +73,8 @@ def create_vector_store(chunks):
     print("FAISS vector database created successfully!")
 
     return vector_store
+
+
 # ==========================================
 # STEP 4: CREATE RETRIEVER
 # ==========================================
@@ -89,8 +88,10 @@ def create_retriever(vector_store):
     print("Retriever created successfully!")
 
     return retriever
+
+
 # ==========================================
-# STEP 5: INITIALIZE GEMINI LLM
+# STEP 5: INITIALIZE GEMINI
 # ==========================================
 
 def create_llm():
@@ -116,56 +117,135 @@ def create_llm():
     print("Gemini LLM initialized successfully!")
 
     return llm
+
+
 # ==========================================
-# STEP 6: CREATE RAG ANSWER CHAIN
+# STEP 6: CREATE HISTORY-AWARE RETRIEVER
 # ==========================================
 
-def create_rag_chain(retriever, llm):
+def create_conversational_retriever(retriever, llm):
 
-    prompt = ChatPromptTemplate.from_template("""
-    You are ResearchMate, an intelligent PDF research assistant.
+    contextualize_prompt = ChatPromptTemplate.from_messages([
+        (
+            "system",
+            """
+            Given the conversation history and the latest user question,
+            rewrite the latest question as a standalone question.
 
-    Answer the question using ONLY the context provided below.
+            Do not answer the question.
 
-    If the answer is not available in the context,
-    clearly say that the information is not available
-    in the uploaded document.
+            Preserve the original meaning and important context.
+            If the question is already standalone, return it unchanged.
+            """
+        ),
+        MessagesPlaceholder(variable_name="chat_history"),
+        ("human", "{input}")
+    ])
 
-    Context:
-    {context}
-
-    Question:
-    {question}
-
-    Answer:
-    """)
-
-    def retrieve_context(inputs):
-
-        documents = retriever.invoke(inputs["question"])
-
-        context = "\n\n".join(
-            document.page_content for document in documents
-        )
-
-        return {
-            "context": context,
-            "question": inputs["question"]
-        }
-
-    rag_chain = (
-        retrieve_context
-        | prompt
-        | llm
-        | StrOutputParser()
+    history_aware_retriever = create_history_aware_retriever(
+        llm,
+        retriever,
+        contextualize_prompt
     )
 
-    print("LangChain RAG chain created successfully!")
+    print("History-aware retriever created successfully!")
 
-    return rag_chain
+    return history_aware_retriever
+
 
 # ==========================================
-# TEST RETRIEVAL
+# STEP 7: CREATE CONVERSATIONAL RAG CHAIN
+# ==========================================
+
+def create_conversational_rag_chain(
+    history_aware_retriever,
+    llm
+):
+
+    answer_prompt = ChatPromptTemplate.from_messages([
+        (
+            "system",
+            """
+            You are ResearchMate, an intelligent PDF research assistant.
+
+            Answer using ONLY the retrieved document context.
+
+            Use the conversation history to understand follow-up questions.
+
+            Do not invent facts or use outside knowledge.
+
+            If the answer is not available in the retrieved context,
+            clearly state that the information is not available
+            in the uploaded document.
+
+            Retrieved context:
+
+            {context}
+            """
+        ),
+
+        MessagesPlaceholder(variable_name="chat_history"),
+
+        ("human", "{input}")
+    ])
+
+    def retrieve_and_answer(inputs):
+
+        documents = history_aware_retriever.invoke({
+            "input": inputs["input"],
+            "chat_history": inputs["chat_history"]
+        })
+
+        context = "\n\n".join(
+            document.page_content
+            for document in documents
+        )
+
+        answer_chain = answer_prompt | llm | StrOutputParser()
+
+        answer = answer_chain.invoke({
+            "context": context,
+            "chat_history": inputs["chat_history"],
+            "input": inputs["input"]
+        })
+
+        return {
+            "answer": answer,
+            "source_documents": documents
+        }
+
+    print("Conversational RAG chain created successfully!")
+
+    return retrieve_and_answer
+
+
+# ==========================================
+# STEP 8: CONVERT HISTORY
+# ==========================================
+
+def convert_chat_history(messages):
+
+    history = []
+
+    for message in messages:
+
+        if message["role"] == "user":
+
+            history.append(
+                HumanMessage(content=message["content"])
+            )
+
+        elif message["role"] == "assistant":
+
+            history.append(
+                AIMessage(content=message["content"])
+            )
+
+    return history
+
+
+# ==========================================
+# STEP 9: TEST CONVERSATIONAL RAG
 # ==========================================
 
 if __name__ == "__main__":
@@ -178,12 +258,34 @@ if __name__ == "__main__":
     retriever = create_retriever(vector_store)
 
     llm = create_llm()
-    rag_chain = create_rag_chain(retriever, llm)
 
-    question = "What is an photosynthesis?"
+    history_aware_retriever = create_conversational_retriever(
+        retriever, llm
+    )
 
-    answer = rag_chain.invoke({"question": question})
+    rag_chain = create_conversational_rag_chain(
+        history_aware_retriever, llm
+    )
 
-    print("\nQuestion:", question)
-    print("\nResearchMate Answer:")
-    print(answer)
+    chat_history = []
+
+    questions = [
+        "What is a Process Control Block (PCB)?",
+        "What information does it contain?",
+        "Why is it important?"
+    ]
+
+    for question in questions:
+
+        result = rag_chain({
+            "input": question,
+            "chat_history": chat_history
+        })
+
+        answer = result["answer"]
+
+        print("\nQuestion:", question)
+        print("\nAnswer:", answer)
+
+        chat_history.append(HumanMessage(content=question))
+        chat_history.append(AIMessage(content=answer))

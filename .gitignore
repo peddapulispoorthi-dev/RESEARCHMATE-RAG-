@@ -15,3 +15,5 @@ __pycache__/
 
 documents/
 researchmate.db
+
+researchmate_backup.db
