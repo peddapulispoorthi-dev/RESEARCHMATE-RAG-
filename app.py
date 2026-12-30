@@ -4,12 +4,15 @@ import hashlib
 import uuid
 import os
 
-from rag import (
+from rag_langchain import (
     load_pdf,
-    chunk_pages,
-    build_index,
-    search,
-    answer,
+    split_documents,
+    create_vector_store,
+    create_retriever,
+    create_llm,
+    create_conversational_retriever,
+    create_conversational_rag_chain,
+    convert_chat_history,
 )
 
 from database import (
@@ -19,7 +22,10 @@ from database import (
     get_conversations,
     get_messages,
     delete_conversation,
+    register_user,
+    authenticate_user,
 )
+
 
 # ---------------- PAGE CONFIGURATION ----------------
 
@@ -29,6 +35,7 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
 
 # ---------------- LIGHT THEME ----------------
 
@@ -87,7 +94,7 @@ hr {
 """, unsafe_allow_html=True)
 
 
-# ---------------- DATABASE AND DOCUMENT FOLDER ----------------
+# ---------------- DATABASE SETUP ----------------
 
 create_tables()
 
@@ -95,17 +102,206 @@ DOCUMENT_FOLDER = "documents"
 os.makedirs(DOCUMENT_FOLDER, exist_ok=True)
 
 
-# ---------------- LOAD SAVED CONVERSATIONS ----------------
+# ---------------- AUTHENTICATION ----------------
 
-if "chats" not in st.session_state:
+if "user" not in st.session_state:
+    st.session_state.user = None
 
-    st.session_state.chats = {}
+if "auth_mode" not in st.session_state:
+    st.session_state.auth_mode = "Login"
 
-    saved_conversations = get_conversations()
+
+if st.session_state.user is None:
+
+    st.markdown(
+        '<div class="main-title">ResearchMate</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        '<div class="subtitle">'
+        'Your intelligent AI research workspace.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.divider()
+
+    left, center, right = st.columns([1, 1.5, 1])
+
+    with center:
+
+        st.markdown("## Welcome to ResearchMate")
+
+        st.write(
+            "Create an account or log in to access your "
+            "private research workspace."
+        )
+
+        auth_mode = st.radio(
+            "Choose an option",
+            ["Login", "Register"],
+            horizontal=True,
+            key="auth_mode",
+        )
+
+        if auth_mode == "Login":
+
+            with st.form("login_form"):
+
+                email = st.text_input("Email address")
+
+                password = st.text_input(
+                    "Password",
+                    type="password",
+                )
+
+                login_button = st.form_submit_button(
+                    "Login",
+                    use_container_width=True,
+                )
+
+            if login_button:
+
+                if not email.strip() or not password:
+
+                    st.error("Please enter your email and password.")
+
+                else:
+
+                    user = authenticate_user(
+                        email.strip().lower(),
+                        password,
+                    )
+
+                    if user:
+
+                        st.session_state.user = user
+                        st.session_state.processed_upload = None
+
+                        st.success("Login successful!")
+                        st.rerun()
+
+                    else:
+
+                        st.error(
+                            "Invalid email or password. "
+                            "Please try again."
+                        )
+
+        else:
+
+            with st.form("register_form"):
+
+                name = st.text_input("Full name")
+
+                email = st.text_input("Email address")
+
+                password = st.text_input(
+                    "Create password",
+                    type="password",
+                )
+
+                confirm_password = st.text_input(
+                    "Confirm password",
+                    type="password",
+                )
+
+                register_button = st.form_submit_button(
+                    "Create account",
+                    use_container_width=True,
+                )
+
+            if register_button:
+
+                if not name.strip() or not email.strip():
+
+                    st.error("Please fill in all required fields.")
+
+                elif len(password) < 8:
+
+                    st.error(
+                        "Password must contain at least 8 characters."
+                    )
+
+                elif password != confirm_password:
+
+                    st.error("Passwords do not match.")
+
+                else:
+
+                    new_user_id = str(uuid.uuid4())
+
+                    try:
+
+                        registered = register_user(
+                            new_user_id,
+                            name.strip(),
+                            email.strip().lower(),
+                            password,
+                        )
+
+                        if registered:
+
+                            st.success(
+                                "Account created successfully! "
+                                "Please log in."
+                            )
+
+                            st.session_state.auth_mode = "Login"
+                            st.rerun()
+
+                        else:
+
+                            st.error(
+                                "This email address is already registered."
+                            )
+
+                    except Exception:
+
+                        st.error(
+                            "Registration failed. Please try again."
+                        )
+
+    st.stop()
+
+
+# ---------------- CURRENT USER ----------------
+
+user = st.session_state.user
+user_id = user["id"]
+
+
+# ---------------- BUILD CONVERSATIONAL RAG ----------------
+
+def build_chat_rag_chain(retriever):
+
+    llm = create_llm()
+
+    history_aware_retriever = create_conversational_retriever(
+        retriever,
+        llm,
+    )
+
+    rag_chain = create_conversational_rag_chain(
+        history_aware_retriever,
+        llm,
+    )
+
+    return rag_chain
+
+
+# ---------------- LOAD USER CONVERSATIONS ----------------
+
+def load_user_chats():
+
+    chats = {}
+
+    saved_conversations = get_conversations(user_id)
 
     for chat_id, title, pdf_name, pdf_path in saved_conversations:
 
-        saved_messages = get_messages(chat_id)
+        saved_messages = get_messages(chat_id, user_id)
 
         messages = []
 
@@ -114,13 +310,17 @@ if "chats" not in st.session_state:
             source_pages = []
 
             if sources:
+
                 try:
+
                     source_pages = [
                         int(page)
                         for page in sources.split(",")
                         if page.strip()
                     ]
+
                 except ValueError:
+
                     source_pages = []
 
             messages.append({
@@ -129,7 +329,7 @@ if "chats" not in st.session_state:
                 "sources": source_pages,
             })
 
-        st.session_state.chats[chat_id] = {
+        chats[chat_id] = {
             "title": title,
             "messages": messages,
             "pdf_name": pdf_name,
@@ -137,8 +337,12 @@ if "chats" not in st.session_state:
             "pdf_hash": None,
             "pages": None,
             "chunks": None,
-            "index": None,
+            "vector_store": None,
+            "retriever": None,
+            "rag_chain": None,
         }
+
+    return chats
 
 
 # ---------------- CREATE NEW CHAT ----------------
@@ -155,7 +359,9 @@ def create_chat():
         "pdf_hash": None,
         "pages": None,
         "chunks": None,
-        "index": None,
+        "vector_store": None,
+        "retriever": None,
+        "rag_chain": None,
     }
 
     st.session_state.active_chat_id = chat_id
@@ -165,44 +371,130 @@ def create_chat():
         "New chat",
         None,
         None,
+        user_id=user_id,
     )
 
 
-# ---------------- ACTIVE CHAT ----------------
 
-if "active_chat_id" not in st.session_state:
-    st.session_state.active_chat_id = None
+# ---------------- INITIALIZE USER WORKSPACE ----------------
 
 if (
-    st.session_state.active_chat_id is None
-    or st.session_state.active_chat_id not in st.session_state.chats
+    st.session_state.get("workspace_user_id") != user_id
+    or "chats" not in st.session_state
 ):
 
+    st.session_state.chats = load_user_chats()
+
+    st.session_state.active_chat_id = None
+
+    st.session_state.workspace_user_id = user_id
+
+    st.session_state.processed_upload = None
+
+    # Open the most recent existing conversation.
     if st.session_state.chats:
 
         st.session_state.active_chat_id = next(
-            iter(st.session_state.chats)
+            reversed(st.session_state.chats)
         )
 
     else:
 
+        # Create a chat only if the user has no conversations.
         create_chat()
 
 
+if "processed_upload" not in st.session_state:
+    st.session_state.processed_upload = None
+
+
+# ---------------- ACTIVE CHAT ----------------
+
 active_id = st.session_state.active_chat_id
+
 chat = st.session_state.chats[active_id]
+
+@st.dialog("Delete conversation?")
+def confirm_delete_chat(chat_id):
+
+    st.warning(
+        "Are you sure you want to delete this conversation? "
+        "Its saved PDF will also be deleted. This action cannot be undone."
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        if st.button("Cancel", use_container_width=True):
+            st.rerun()
+
+    with col2:
+        if st.button(
+            "Delete",
+            type="primary",
+            use_container_width=True,
+        ):
+
+            conversation = st.session_state.chats.get(chat_id)
+
+            if conversation:
+
+                pdf_path = conversation.get("pdf_path")
+
+                user_folder = os.path.abspath(
+                    os.path.join(DOCUMENT_FOLDER, user_id)
+                )
+
+                if pdf_path:
+                    absolute_pdf_path = os.path.abspath(pdf_path)
+
+                    if (
+                        absolute_pdf_path.startswith(user_folder + os.sep)
+                        and os.path.isfile(absolute_pdf_path)
+                    ):
+                        os.remove(absolute_pdf_path)
+
+                delete_conversation(chat_id, user_id)
+                del st.session_state.chats[chat_id]
+
+                if chat_id == st.session_state.active_chat_id:
+                    create_chat()
+
+                st.session_state.processed_upload = None
+                st.rerun()
 
 
 # ---------------- SIDEBAR ----------------
 
 with st.sidebar:
 
-    st.title("🧠📄 ResearchMate")
-    st.caption("Your AI research workspace")
+    st.title("📚 ResearchMate")
 
+    st.caption("Your private AI research workspace")
+
+    st.markdown(f"**Logged in as:** {user['name']}")
+
+    # Logout button
+    if st.button("Logout", use_container_width=True):
+
+        for key in [
+            "user",
+            "chats",
+            "active_chat_id",
+            "workspace_user_id",
+            "processed_upload",
+        ]:
+            st.session_state.pop(key, None)
+
+        st.rerun()
+
+    st.divider()
+
+    # New chat button
     if st.button("＋ New Chat", use_container_width=True):
 
         create_chat()
+        st.session_state.processed_upload = None
         st.rerun()
 
     st.divider()
@@ -230,6 +522,7 @@ with st.sidebar:
             ):
 
                 st.session_state.active_chat_id = chat_id
+                st.session_state.processed_upload = None
                 st.rerun()
 
         with col2:
@@ -240,33 +533,13 @@ with st.sidebar:
                 help="Delete conversation",
             ):
 
-                # Delete the PDF belonging to this conversation
-                pdf_path = conversation.get("pdf_path")
-
-                if pdf_path and os.path.exists(pdf_path):
-                    os.remove(pdf_path)
-
-                delete_conversation(chat_id)
-
-                del st.session_state.chats[chat_id]
-
-                if chat_id == st.session_state.active_chat_id:
-
-                    st.session_state.active_chat_id = None
-
-                    if st.session_state.chats:
-                        st.session_state.active_chat_id = next(
-                            iter(st.session_state.chats)
-                        )
-                    else:
-                        create_chat()
-
-                st.rerun()
+                confirm_delete_chat(chat_id)
 
     st.divider()
 
-    st.caption("Conversations are saved in SQLite.")
-    st.caption("Uploaded PDFs are saved on your computer.")
+    st.caption("Your conversations are stored separately by account.")
+    st.caption("Your uploaded PDFs are stored in your user folder.")
+
 
 
 # ---------------- REFRESH ACTIVE CHAT ----------------
@@ -276,36 +549,39 @@ chat = st.session_state.chats[active_id]
 
 
 # ---------------- RESTORE SAVED PDF ----------------
+
 if (
     chat["pdf_path"]
     and os.path.exists(chat["pdf_path"])
-    and chat["index"] is None
+    and chat["vector_store"] is None
 ):
 
     try:
 
-        with st.spinner("Restoring your saved PDF..."):
+        with st.spinner("Restoring your saved PDF with LangChain..."):
 
-            pages = load_pdf(chat["pdf_path"])
-
-            chunks = chunk_pages(
-                pages,
-                chunk_size=500,
-            )
+            documents = load_pdf(chat["pdf_path"])
+            chunks = split_documents(documents)
 
             if not chunks:
+
                 st.error("No readable text found in the saved PDF.")
 
             else:
 
-                index = build_index(chunks)
+                vector_store = create_vector_store(chunks)
+                retriever = create_retriever(vector_store)
+
+                rag_chain = build_chat_rag_chain(retriever)
 
                 with open(chat["pdf_path"], "rb") as pdf_file:
                     pdf_bytes = pdf_file.read()
 
-                chat["pages"] = pages
+                chat["pages"] = documents
                 chat["chunks"] = chunks
-                chat["index"] = index
+                chat["vector_store"] = vector_store
+                chat["retriever"] = retriever
+                chat["rag_chain"] = rag_chain
                 chat["pdf_hash"] = hashlib.sha256(
                     pdf_bytes
                 ).hexdigest()
@@ -314,13 +590,13 @@ if (
 
         st.error(f"Could not restore saved PDF: {e}")
 
+
 elif chat["pdf_path"] and not os.path.exists(chat["pdf_path"]):
 
     st.warning(
         "The saved PDF file could not be found. "
         "Please upload the document again."
     )
-
 
 
 # ---------------- MAIN HEADER ----------------
@@ -332,8 +608,7 @@ st.markdown(
 
 st.markdown(
     '<div class="subtitle">'
-    'Your personal AI research assistant. '
-    'Upload a PDF and explore it with questions.'
+    'Your intelligent workspace for exploring research papers and PDFs.'
     '</div>',
     unsafe_allow_html=True,
 )
@@ -341,7 +616,7 @@ st.markdown(
 
 # ---------------- DOCUMENT STATUS ----------------
 
-if chat["index"] is not None:
+if chat["vector_store"] is not None:
 
     col1, col2, col3 = st.columns(3)
 
@@ -371,9 +646,12 @@ st.divider()
 
 # ---------------- CONVERSATION TITLE ----------------
 
-st.markdown(f"### 💬 {chat['title']}")
+if chat["pdf_name"] or chat["messages"]:
 
-st.divider()
+    st.markdown(f"### 💬 {chat['title']}")
+
+    st.divider()
+
 
 # ---------------- DISPLAY CHAT ----------------
 
@@ -392,16 +670,34 @@ if chat["messages"]:
                     + ", ".join(map(str, message["sources"]))
                 )
 
-else:
+elif not chat["pdf_name"]:
 
     st.markdown("""
-    ### 👋 Welcome to ResearchMate!
-
-    Upload a research paper or study PDF.
-
-    Ask questions, understand complex topics,
-    and explore your documents using AI.
-    """)
+    <div style="
+        background: white;
+        padding: 35px;
+        border-radius: 16px;
+        border: 1px solid #e5eaf2;
+        margin-top: 20px;
+        margin-bottom: 25px;
+    ">
+        <h2 style="color:#172554; margin-bottom:10px;">
+            👋 Welcome!
+        </h2>
+        <p style="color:#64748b; font-size:16px;">
+            Your research journey starts here.
+        </p>
+        <p style="color:#475569;">
+            Upload a research paper, study material, or any PDF.
+            Ask questions and explore its contents with AI.
+        </p>
+        <p style="color:#64748b; font-size:14px;">
+            📄 Document understanding &nbsp; • &nbsp;
+            💬 Conversational Q&A &nbsp; • &nbsp;
+            🔎 Source references
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
 
 
 # ---------------- PDF UPLOAD ----------------
@@ -425,67 +721,82 @@ if uploaded_file is not None:
 
     current_hash = hashlib.sha256(pdf_bytes).hexdigest()
 
-    if current_hash != chat["pdf_hash"]:
+    upload_signature = (
+        active_id,
+        uploaded_file.name,
+        current_hash,
+    )
 
-        with st.spinner("Processing and saving your PDF..."):
+    if st.session_state.get("processed_upload") != upload_signature:
+
+        if chat["pdf_name"] or chat["messages"]:
+
+            create_chat()
+
+            active_id = st.session_state.active_chat_id
+            chat = st.session_state.chats[active_id]
+
+        with st.spinner("Processing your PDF with LangChain..."):
 
             try:
 
-                # Create a unique filename for this conversation
-                safe_filename = uploaded_file.name.replace("\\", "/").split("/")[-1]
+                safe_filename = os.path.basename(
+                    uploaded_file.name.replace("\\", "/")
+                )
+
+                user_folder = os.path.join(
+                    DOCUMENT_FOLDER,
+                    user_id,
+                )
+
+                os.makedirs(user_folder, exist_ok=True)
 
                 pdf_path = os.path.join(
-                    DOCUMENT_FOLDER,
+                    user_folder,
                     f"{active_id}_{safe_filename}",
                 )
 
-                # Save the uploaded PDF on the computer
                 with open(pdf_path, "wb") as pdf_file:
                     pdf_file.write(pdf_bytes)
 
-                # Extract PDF text
-                pages = load_pdf(pdf_path)
-
-                chunks = chunk_pages(
-                    pages,
-                    chunk_size=500,
-                )
+                documents = load_pdf(pdf_path)
+                chunks = split_documents(documents)
 
                 if not chunks:
+
                     os.remove(pdf_path)
+
                     st.error("No readable text found in this PDF.")
                     st.stop()
 
-                # Build FAISS index
-                index = build_index(chunks)
+                vector_store = create_vector_store(chunks)
+                retriever = create_retriever(vector_store)
+                rag_chain = build_chat_rag_chain(retriever)
 
-                # Remove the previous PDF if this chat had one
-                old_pdf_path = chat.get("pdf_path")
-
-                if (
-                    old_pdf_path
-                    and old_pdf_path != pdf_path
-                    and os.path.exists(old_pdf_path)
-                ):
-                    os.remove(old_pdf_path)
-
-                # Update current conversation
-                chat["pages"] = pages
+                chat["pages"] = documents
                 chat["chunks"] = chunks
-                chat["index"] = index
+                chat["vector_store"] = vector_store
+                chat["retriever"] = retriever
+                chat["rag_chain"] = rag_chain
                 chat["pdf_name"] = safe_filename
                 chat["pdf_path"] = pdf_path
                 chat["pdf_hash"] = current_hash
 
-                # Save PDF information in SQLite
                 save_conversation(
                     active_id,
                     chat["title"],
                     chat["pdf_name"],
                     chat["pdf_path"],
+                    user_id=user_id,
                 )
 
-                st.success("PDF processed and saved successfully!")
+                st.session_state.processed_upload = (
+                    active_id,
+                    uploaded_file.name,
+                    current_hash,
+                )
+
+                st.success("PDF processed successfully!")
 
                 st.rerun()
 
@@ -508,18 +819,18 @@ with st.form(
     question = st.text_input(
         "Your question",
         placeholder="Ask anything about your uploaded PDF...",
-        disabled=chat["index"] is None,
+        disabled=chat["vector_store"] is None,
         label_visibility="collapsed",
     )
 
     submitted = st.form_submit_button(
         "Send ➤",
         use_container_width=True,
-        disabled=chat["index"] is None,
+        disabled=chat["vector_store"] is None,
     )
 
 
-# ---------------- GENERATE ANSWER ----------------
+# ---------------- GENERATE CONVERSATIONAL ANSWER ----------------
 
 if submitted and question.strip():
 
@@ -527,31 +838,30 @@ if submitted and question.strip():
 
         with st.spinner("ResearchMate is thinking..."):
 
-            hits = search(
-                question,
-                chat["index"],
-                chat["chunks"],
-                k=min(12, len(chat["chunks"])),
+            chat_history = convert_chat_history(
+                chat["messages"]
             )
 
-            response = answer(question, hits)
+            result = chat["rag_chain"]({
+                "input": question,
+                "chat_history": chat_history,
+            })
+
+            response = result["answer"]
+
+            retrieved_docs = result["source_documents"]
 
             source_pages = set()
 
-            for hit in hits:
+            for document in retrieved_docs:
 
-                chunk = hit[0] if isinstance(hit, tuple) else hit
+                page = document.metadata.get("page")
 
-                if isinstance(chunk, dict):
-
-                    page = chunk.get("page")
-
-                    if page is not None:
-                        source_pages.add(page)
+                if page is not None:
+                    source_pages.add(int(page) + 1)
 
             source_pages = sorted(source_pages)
 
-        # Generate conversation title
         if not chat["messages"]:
 
             chat["title"] = question[:40]
@@ -559,15 +869,14 @@ if submitted and question.strip():
             if len(question) > 40:
                 chat["title"] += "..."
 
-        # Save conversation information
         save_conversation(
             active_id,
             chat["title"],
             chat["pdf_name"],
             chat["pdf_path"],
+            user_id=user_id,
         )
 
-        # Save question
         chat["messages"].append({
             "role": "user",
             "content": question,
@@ -579,7 +888,6 @@ if submitted and question.strip():
             question,
         )
 
-        # Save answer
         chat["messages"].append({
             "role": "assistant",
             "content": response,
@@ -604,6 +912,7 @@ if submitted and question.strip():
             chat["title"],
             chat["pdf_name"],
             chat["pdf_path"],
+            user_id=user_id,
         )
 
         chat["messages"].append({
@@ -640,5 +949,5 @@ st.divider()
 
 st.caption(
     "ResearchMate | Python • Streamlit • SQLite • "
-    "FAISS • Sentence Transformers • Gemini"
+    "LangChain • FAISS • Hugging Face • Gemini"
 )
